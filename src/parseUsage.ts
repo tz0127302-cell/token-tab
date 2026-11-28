@@ -1,9 +1,17 @@
+import type { NoteCode } from './notes';
 import type { TokenCounts } from './tokens';
 
+export type UsageErrorCode = 'empty' | 'invalid' | 'noUsage' | 'notInteger' | 'cachedExceeds';
+
 export class UsageParseError extends Error {
-  constructor(message: string) {
+  readonly code: UsageErrorCode;
+  readonly field?: string;
+
+  constructor(code: UsageErrorCode, message: string, field?: string) {
     super(message);
     this.name = 'UsageParseError';
+    this.code = code;
+    this.field = field;
   }
 }
 
@@ -14,7 +22,7 @@ export interface ParsedUsage {
   family: UsageFamily;
   modelHint: string | null;
   reasoningTokens: number | null;
-  notes: string[];
+  notes: NoteCode[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -31,7 +39,7 @@ function tokenAt(record: Record<string, unknown>, key: string): number {
     const parsed = Number(value.trim());
     if (Number.isSafeInteger(parsed)) return parsed;
   }
-  throw new UsageParseError(`${key} must be a non-negative whole number.`);
+  throw new UsageParseError('notInteger', `${key} must be a non-negative whole number.`, key);
 }
 
 function isUsage(record: Record<string, unknown>): boolean {
@@ -48,7 +56,7 @@ function isUsage(record: Record<string, unknown>): boolean {
   );
 }
 
-function readWrites(record: Record<string, unknown>, notes: string[]): { cacheWrite5m: number; cacheWrite1h: number } {
+function readWrites(record: Record<string, unknown>, notes: NoteCode[]): { cacheWrite5m: number; cacheWrite1h: number } {
   let fromObject = false;
   let write5m = 0;
   let write1h = 0;
@@ -64,12 +72,12 @@ function readWrites(record: Record<string, unknown>, notes: string[]): { cacheWr
   const aggregate = hasAggregate ? tokenAt(record, 'cache_creation_input_tokens') : null;
   if (fromObject) {
     if (aggregate != null && aggregate !== write5m + write1h) {
-      notes.push('cache_creation and cache_creation_input_tokens disagreed; the 5-minute and 1-hour split was used.');
+      notes.push({ id: 'cache-disagree' });
     }
     return { cacheWrite5m: write5m, cacheWrite1h: write1h };
   }
   if (aggregate != null && aggregate > 0) {
-    notes.push('cache_creation_input_tokens was priced at the 5-minute write rate.');
+    notes.push({ id: 'cache-5m' });
   }
   return { cacheWrite5m: aggregate ?? 0, cacheWrite1h: 0 };
 }
@@ -87,13 +95,10 @@ function parseOpenAI(record: Record<string, unknown>, totalKey: 'prompt_tokens' 
   const details = isRecord(record[detailKey]) ? record[detailKey] : null;
   const cached = details ? tokenAt(details, 'cached_tokens') : 0;
   if (cached > total) {
-    throw new UsageParseError('Cached tokens are larger than the input total, so the cache miss would be negative.');
+    throw new UsageParseError('cachedExceeds', 'Cached tokens are larger than the input total, so the cache miss would be negative.');
   }
   const reasoning = reasoningFrom(record, reasoningKey);
-  const notes: string[] = [];
-  if (reasoning != null && reasoning > 0) {
-    notes.push('Reasoning tokens are already included in the output count and were not added again.');
-  }
+  const notes: NoteCode[] = [];
   return {
     family: 'openai',
     modelHint,
@@ -110,7 +115,7 @@ function parseOpenAI(record: Record<string, unknown>, totalKey: 'prompt_tokens' 
 }
 
 function parseAnthropic(record: Record<string, unknown>, modelHint: string | null): ParsedUsage {
-  const notes: string[] = [];
+  const notes: NoteCode[] = [];
   const writes = readWrites(record, notes);
   return {
     family: 'anthropic',
@@ -136,10 +141,7 @@ function parseGeneric(record: Record<string, unknown>, modelHint: string | null)
     family: 'generic',
     modelHint,
     reasoningTokens: null,
-    notes:
-      cached > 0
-        ? ['Generic input_tokens are the cache miss, not an OpenAI-style prompt total. Cached tokens were not subtracted.']
-        : [],
+    notes: cached > 0 ? [{ id: 'generic-cache' }] : [],
     counts: {
       input: tokenAt(record, 'input_tokens'),
       output: tokenAt(record, 'output_tokens'),
@@ -209,22 +211,23 @@ function unwrapFence(text: string): string {
 
 export function parseUsageJson(raw: string): ParsedUsage {
   const text = unwrapFence(raw.replace(/^\uFEFF/, '').trim());
-  if (!text) throw new UsageParseError('Paste a usage JSON object first.');
+  if (!text) throw new UsageParseError('empty', 'Paste a usage JSON object first.');
   let data: unknown;
   try {
     data = JSON.parse(text);
   } catch {
-    throw new UsageParseError('That text is not valid JSON.');
+    throw new UsageParseError('invalid', 'That text is not valid JSON.');
   }
   const hits: Hit[] = [];
   walk(data, null, 0, hits);
   if (hits.length === 0) {
     throw new UsageParseError(
+      'noUsage',
       'No usage object found. Expected an OpenAI usage object, an Anthropic usage object, or {input_tokens, output_tokens}.',
     );
   }
   hits.sort((a, b) => b.score - a.score || b.depth - a.depth);
   const best = hits[0];
-  if (!best) throw new UsageParseError('No usage object found.');
+  if (!best) throw new UsageParseError('noUsage', 'No usage object found.');
   return best.parsed;
 }

@@ -10,6 +10,12 @@ On 26–27 November 2026, DeepSeek started testing an in-app slip that shows the
 
 ![The order form on a narrow screen](docs/mobile.png)
 
+The page has an English / 中文 switch in the header. The choice is saved in this browser. On a first visit, a browser language starting with `zh` opens in Simplified Chinese.
+
+页面右上角可以在 English 和中文之间切换，选择会记在这台浏览器里。第一次打开时，如果浏览器语言以 `zh` 开头，默认是简体中文。
+
+![简体中文客人账单](docs/zh-receipt.png)
+
 ## 中文简介
 
 token-tab 是一张可以分享的 LLM「客人账单」。2026 年 11 月 26–27 日，DeepSeek 开始灰度测试：每一轮对话结束后展示 token 用量，并按 API 价格估算费用，同时标明个人聊天仍然免费。同一时期，公开价目上已经能看到新的旗舰单价，包括 OpenAI 的 GPT-6.2 Astra 与 GPT-6.2 Sol。

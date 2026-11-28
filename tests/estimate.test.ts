@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { HEURISTIC_LABEL, estimateTokensFromText } from '../src/estimate';
+import { en } from '../src/i18n/en';
+import { estimateTokensFromText } from '../src/estimate';
 import { parseTokenField } from '../src/tokens';
 
 describe('token heuristic', () => {
@@ -14,8 +15,9 @@ describe('token heuristic', () => {
   });
 
   it('never describes itself as a billing count', () => {
-    expect(HEURISTIC_LABEL.toLowerCase()).toContain('not a billing count');
-    expect(HEURISTIC_LABEL.toLowerCase()).toContain('tokenizer');
+    expect(en.receipt.heuristicDetail.toLowerCase()).toContain('not a billing count');
+    expect(en.receipt.heuristicDetail.toLowerCase()).toContain('tokenizer');
+    expect(en.receipt.heuristicDetail.toLowerCase()).not.toContain('official invoice');
   });
 });
 

@@ -33,15 +33,15 @@ export function formatTokens(value: number): string {
   return new Intl.NumberFormat('en-US').format(value);
 }
 
-export function parseTokenField(raw: string): { ok: true; value: number } | { ok: false; error: string } {
+export function parseTokenField(raw: string): { ok: true; value: number } | { ok: false; error: 'whole' | 'huge' } {
   const text = raw.trim();
   if (text === '') return { ok: true, value: 0 };
   if (!/^\d+$/.test(text)) {
-    return { ok: false, error: 'Use a whole number, 0 or greater.' };
+    return { ok: false, error: 'whole' as const };
   }
   const value = Number(text);
   if (!Number.isSafeInteger(value)) {
-    return { ok: false, error: 'That count is too large to price exactly.' };
+    return { ok: false, error: 'huge' as const };
   }
   return { ok: true, value };
 }

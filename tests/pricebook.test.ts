@@ -68,7 +68,7 @@ describe('price book', () => {
       AS_OF,
     );
     expect(long?.id).toBe('anthropic-claude-haiku-5-5-long');
-    expect(long?.note).toMatch(/over 100K/);
+    expect(long?.notes).toContainEqual({ id: 'haiku-long' });
   });
 
   it('treats an open window as fitting only inside its dates', () => {

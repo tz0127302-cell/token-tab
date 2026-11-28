@@ -1,4 +1,5 @@
 import { isIsoDate } from './dates';
+import { isNoteCode, type NoteCode } from './notes';
 import {
   PRICEBOOK,
   blankCustomModel,
@@ -24,7 +25,7 @@ export interface SessionState {
   compareIds: string[];
   sample: boolean;
   reasoningTokens: number | null;
-  extraNotes: string[];
+  extraNotes: NoteCode[];
 }
 
 export interface Persisted {
@@ -76,7 +77,15 @@ function asSession(value: unknown): SessionState | null {
   const text = (key: string, max: number) => (typeof value[key] === 'string' ? value[key].slice(0, max) : '');
   const reasoning = value.reasoningTokens;
   const notes = Array.isArray(value.extraNotes)
-    ? value.extraNotes.filter((note): note is string => typeof note === 'string').slice(0, 8).map((note) => note.slice(0, 400))
+    ? value.extraNotes
+        .map((note) => {
+          if (!isNoteCode(note)) return null;
+          if (note.id === 'unknown-model') return { id: 'unknown-model' as const, hint: note.hint.slice(0, 80) };
+          if (note.id === 'selected') return { id: 'selected' as const, modelId: note.modelId.slice(0, 80) };
+          return note;
+        })
+        .filter((note): note is NoteCode => note != null)
+        .slice(0, 8)
     : [];
   const compareIds = Array.isArray(value.compareIds)
     ? value.compareIds.filter((id): id is string => typeof id === 'string').slice(0, 24)
