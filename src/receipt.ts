@@ -1,8 +1,11 @@
-import { lineDetail, priceTokens, type PricedLine } from './cost';
+import { priceTokens, type PricedLine } from './cost';
 import { formatCheckNo, formatLongDate, isIsoDate } from './dates';
 import { escapeXml } from './escape';
-import { HEURISTIC_LABEL } from './estimate';
+import { fill } from './i18n/catalog';
+import type { Messages } from './i18n/en';
+import type { Locale } from './i18n/locale';
 import { formatMicroUsd } from './money';
+import type { NoteCode } from './notes';
 import { rateMark, ratesOf, type ModelSpec } from './pricebook';
 import { formatTokens, type TokenCounts, type TokenOrigins } from './tokens';
 
@@ -19,7 +22,7 @@ export interface BuildReceiptInput {
   primary: BuiltModel;
   compares: BuiltModel[];
   reasoningTokens: number | null;
-  extraNotes: string[];
+  extraNotes: NoteCode[];
 }
 
 export interface ReceiptLine {
@@ -33,7 +36,7 @@ export interface ReceiptLine {
 
 export interface ReceiptCompare {
   name: string;
-  mark: '' | 'EDITED' | 'UNVERIFIED';
+  mark: string;
   amount: string;
   delta: string;
   direction: 'more' | 'less' | 'same';
@@ -44,7 +47,7 @@ export interface Receipt {
   dateLabel: string;
   guest: string;
   modelName: string;
-  mark: '' | 'EDITED' | 'UNVERIFIED';
+  mark: string;
   tier: string;
   lines: ReceiptLine[];
   total: string;
@@ -53,96 +56,142 @@ export interface Receipt {
   footnotes: string[];
 }
 
-const ORIGIN_LABEL: Record<keyof TokenCounts, string> = {
-  input: 'cache-miss input',
-  cached: 'cache-hit input',
-  output: 'output',
-  cacheWrite5m: '5-minute cache writes',
-  cacheWrite1h: '1-hour cache writes',
-};
-
-export const INVOICE_NOTE =
-  'Estimate, not a provider invoice, and not a charge. Anything not printed as its own line — tool calls, taxes, regional uplifts, batch, fast, or cache storage — is outside this check.';
-
-export const ROUND_NOTE =
-  'Each line rounds half-up to the nearest micro-dollar. The total is the sum of those lines.';
-
-export function formatDelta(delta: bigint): { text: string; direction: 'more' | 'less' | 'same' } {
-  if (delta === 0n) return { text: 'Same total as this check', direction: 'same' };
-  if (delta > 0n) return { text: `${formatMicroUsd(delta)} more than this check`, direction: 'more' };
-  return { text: `${formatMicroUsd(-delta)} less than this check`, direction: 'less' };
+function markLabel(code: '' | 'EDITED' | 'UNVERIFIED', m: Messages): string {
+  if (code === 'EDITED') return m.card.edited;
+  if (code === 'UNVERIFIED') return m.card.unverified;
+  return '';
 }
 
-function toLine(line: PricedLine): ReceiptLine {
+function localeOf(m: Messages): Locale {
+  return m.locale === 'zh-Hans' ? 'zh-Hans' : 'en';
+}
+
+function modelCopy(spec: ModelSpec, m: Messages): { name: string; tier: string; source: string } {
+  if (!spec.verified) {
+    return { name: spec.name, tier: m.custom.tier, source: m.custom.source };
+  }
+  const row = (m.models as Record<string, { name: string; tier: string; note: string } | undefined>)[spec.id];
   return {
-    label: line.label,
+    name: row?.name ?? spec.name,
+    tier: row?.tier ?? spec.tier,
+    source: spec.sourceLabel || m.custom.source,
+  };
+}
+
+export function formatDelta(delta: bigint, m: Messages): { text: string; direction: 'more' | 'less' | 'same' } {
+  if (delta === 0n) return { text: m.receipt.same, direction: 'same' };
+  if (delta > 0n) return { text: fill(m.receipt.more, { amount: formatMicroUsd(delta) }), direction: 'more' };
+  return { text: fill(m.receipt.less, { amount: formatMicroUsd(-delta) }), direction: 'less' };
+}
+
+function lineLabel(key: PricedLine['key'], m: Messages): string {
+  if (key === 'input') return m.receipt.lines.input;
+  if (key === 'cached') return m.receipt.lines.cached;
+  if (key === 'output') return m.receipt.lines.output;
+  if (key === 'cacheWrite5m') return m.receipt.lines.write5;
+  return m.receipt.lines.write1;
+}
+
+function linePhrase(line: PricedLine, m: Messages): string {
+  const tokens = formatTokens(line.tokens);
+  if (line.rateMicro == null) {
+    if (line.tokens > 0) {
+      if (line.key === 'input') return m.receipt.detail.missingInput;
+      if (line.key === 'cached') return m.receipt.detail.missingCached;
+      if (line.key === 'output') return m.receipt.detail.missingOutput;
+      if (line.key === 'cacheWrite5m') return m.receipt.detail.missingWrite5;
+      return m.receipt.detail.missingWrite1;
+    }
+    return fill(m.receipt.detail.none, { tokens });
+  }
+  return fill(m.receipt.detail.rate, { tokens, rate: formatMicroUsd(line.rateMicro) });
+}
+
+function toLine(line: PricedLine, m: Messages): ReceiptLine {
+  return {
+    label: lineLabel(line.key, m),
     tokens: line.tokens,
     rate: line.rateMicro == null ? null : formatMicroUsd(line.rateMicro),
-    detail: lineDetail(line),
+    detail: linePhrase(line, m),
     amount: line.excluded ? '—' : formatMicroUsd(line.costMicro),
     excluded: line.excluded,
   };
 }
 
-function sourceFootnote(models: BuiltModel[]): string {
-  const labels = [...new Set(models.map((model) => model.spec.sourceLabel || 'this browser'))];
-  const dates = [...new Set(models.map((model) => (isIsoDate(model.spec.asOf) ? formatLongDate(model.spec.asOf) : model.spec.asOf)))];
-  let text = `Prices as of ${dates.join(', ')}. Source: ${labels.join('; ')}.`;
-  if (models.some((model) => model.edited)) {
-    text += ' At least one rate was then edited on this device.';
-  }
-  if (models.some((model) => !model.spec.verified)) {
-    text += ' An unverified row was typed on this device and is not a published price.';
-  }
+function sourceFootnote(models: BuiltModel[], m: Messages): string {
+  const labels = [...new Set(models.map((model) => modelCopy(model.spec, m).source))];
+  const dates = [
+    ...new Set(models.map((model) => (isIsoDate(model.spec.asOf) ? formatLongDate(model.spec.asOf, localeOf(m)) : model.spec.asOf))),
+  ];
+  let text = fill(m.receipt.source, { dates: dates.join(', '), sources: labels.join('; ') });
+  if (models.some((model) => model.edited)) text += m.receipt.sourceEdited;
+  if (models.some((model) => !model.spec.verified)) text += m.receipt.sourceUnverified;
   return text;
 }
 
-export function buildReceipt(input: BuildReceiptInput): Receipt {
+function originLabel(key: keyof TokenCounts, m: Messages): string {
+  if (key === 'input') return m.notes.originInput;
+  if (key === 'cached') return m.notes.originCached;
+  if (key === 'output') return m.notes.originOutput;
+  if (key === 'cacheWrite5m') return m.notes.originWrite5;
+  return m.notes.originWrite1;
+}
+
+export function renderNote(note: NoteCode, m: Messages, models: readonly ModelSpec[]): string {
+  if (note.id === 'cache-disagree') return m.notes.cacheDisagree;
+  if (note.id === 'cache-5m') return m.notes.cache5m;
+  if (note.id === 'generic-cache') return m.notes.genericCache;
+  if (note.id === 'haiku-long') return m.notes.haikuLong;
+  if (note.id === 'deepseek-offpeak') return m.notes.deepseekOffpeak;
+  if (note.id === 'unknown-model') return fill(m.notes.unknownModel, { hint: note.hint });
+  const spec = models.find((model) => model.id === note.modelId);
+  const name = spec ? modelCopy(spec, m).name : note.modelId;
+  return fill(m.notes.selected, { name });
+}
+
+export function buildReceipt(input: BuildReceiptInput, m: Messages): Receipt {
+  const locale = localeOf(m);
+  const primaryCopy = modelCopy(input.primary.spec, m);
   const primaryPriced = priceTokens(input.counts, ratesOf(input.primary.spec));
-  const lines = primaryPriced.lines.map(toLine);
+  const lines = primaryPriced.lines.map((line) => toLine(line, m));
   const compares: ReceiptCompare[] = input.compares.map((model) => {
     const priced = priceTokens(input.counts, ratesOf(model.spec));
-    const delta = formatDelta(priced.totalMicro - primaryPriced.totalMicro);
+    const delta = formatDelta(priced.totalMicro - primaryPriced.totalMicro, m);
+    const copy = modelCopy(model.spec, m);
     return {
-      name: model.spec.name,
-      mark: rateMark(model.spec.verified, model.edited),
+      name: copy.name,
+      mark: markLabel(rateMark(model.spec.verified, model.edited), m),
       amount: formatMicroUsd(priced.totalMicro),
       delta: delta.text,
       direction: delta.direction,
     };
   });
 
-  const footnotes: string[] = [INVOICE_NOTE, ROUND_NOTE];
+  const footnotes: string[] = [m.receipt.invoice, m.receipt.round];
   const heuristicFields = (Object.keys(input.origins) as (keyof TokenCounts)[])
     .filter((key) => input.origins[key] === 'heuristic' && input.counts[key] > 0)
-    .map((key) => ORIGIN_LABEL[key]);
+    .map((key) => originLabel(key, m));
   if (heuristicFields.length > 0) {
-    footnotes.push(`${heuristicFields.join(', ')}: ${HEURISTIC_LABEL}`);
+    footnotes.push(fill(m.receipt.heuristicLead, { fields: heuristicFields.join(', '), detail: m.receipt.heuristicDetail }));
   }
   if (input.reasoningTokens != null && input.reasoningTokens > 0) {
-    footnotes.push(
-      `Output includes ${formatTokens(input.reasoningTokens)} reasoning tokens. They are already inside the output count and were not added again.`,
-    );
+    footnotes.push(fill(m.receipt.reasoning, { count: formatTokens(input.reasoningTokens) }));
   }
-  if (lines.some((line) => line.excluded)) {
-    footnotes.push('A line with no rate was left off the total.');
-  }
-  for (const note of input.extraNotes) {
-    if (note.trim()) footnotes.push(note.trim());
-  }
-  if (input.compares.length > 0) {
-    footnotes.push('Comparison rows use these same token counts at each row’s own rates.');
-  }
-  footnotes.push(sourceFootnote([input.primary, ...input.compares]));
+  if (lines.some((line) => line.excluded)) footnotes.push(m.receipt.excluded);
+  const known = [input.primary.spec, ...input.compares.map((model) => model.spec)];
+  for (const note of input.extraNotes) footnotes.push(renderNote(note, m, known));
+  if (input.compares.length > 0) footnotes.push(m.receipt.compareNote);
+  footnotes.push(sourceFootnote([input.primary, ...input.compares], m));
 
-  const guest = input.guest.trim().slice(0, 80) || 'Walk-in';
+  const guest = input.guest.trim().slice(0, 80) || m.receipt.walkIn;
+  const mark = markLabel(rateMark(input.primary.spec.verified, input.primary.edited), m);
   return {
     checkNo: formatCheckNo(input.isoDate),
-    dateLabel: formatLongDate(input.isoDate),
+    dateLabel: isIsoDate(input.isoDate) ? formatLongDate(input.isoDate, locale) : m.receipt.undated,
     guest,
-    modelName: input.primary.spec.name,
-    mark: rateMark(input.primary.spec.verified, input.primary.edited),
-    tier: input.primary.spec.tier,
+    modelName: primaryCopy.name,
+    mark,
+    tier: primaryCopy.tier,
     lines,
     total: formatMicroUsd(primaryPriced.totalMicro),
     totalMicro: primaryPriced.totalMicro,
@@ -166,19 +215,19 @@ function splitLine(left: string, right: string): string {
   return `${left}\n${right.padStart(COL)}`;
 }
 
-function wrapPlain(text: string): string[] {
-  return wrapText(text, COL);
+function wrapFor(text: string, latinMax: number): string[] {
+  const max = /[\u3400-\u9fff]/.test(text) ? Math.max(12, Math.round(latinMax * 0.46)) : latinMax;
+  return wrapText(text, max);
 }
 
-export function renderPlain(receipt: Receipt): string {
+export function renderPlain(receipt: Receipt, m: Messages): string {
   const rule = '='.repeat(COL);
   const thin = '-'.repeat(COL);
   const lines = [
     rule,
     center('token-tab'),
-    center('GUEST CHECK'),
-    center(`No. ${receipt.checkNo}`),
-    center(receipt.dateLabel),
+    center(m.receipt.plainGuest),
+    center(fill(m.receipt.numberLine, { no: receipt.checkNo, date: receipt.dateLabel })),
     center(receipt.guest),
     thin,
     receipt.modelName,
@@ -190,9 +239,9 @@ export function renderPlain(receipt: Receipt): string {
     lines.push(splitLine(line.label, line.amount));
     lines.push(`  ${line.detail}`);
   }
-  lines.push(thin, splitLine('TOTAL', receipt.total));
+  lines.push(thin, splitLine(m.receipt.total, receipt.total));
   if (receipt.compares.length > 0) {
-    lines.push(thin, 'WHAT THIS WOULD HAVE COST');
+    lines.push(thin, m.receipt.wouldCost);
     for (const compare of receipt.compares) {
       const name = compare.mark ? `${compare.name} [${compare.mark}]` : compare.name;
       lines.push(splitLine(name, compare.amount));
@@ -201,9 +250,9 @@ export function renderPlain(receipt: Receipt): string {
   }
   lines.push(thin);
   for (const note of receipt.footnotes) {
-    lines.push(...wrapPlain(note), '');
+    lines.push(...wrapFor(note, COL), '');
   }
-  lines.push(center('not an invoice'), rule);
+  lines.push(center(m.receipt.notInvoice), rule);
   return `${lines.join('\n').replace(/\n{3,}/g, '\n\n')}\n`;
 }
 
@@ -211,22 +260,24 @@ function mdCell(value: string): string {
   return value.replace(/\|/g, '/').replace(/\r?\n/g, ' ');
 }
 
-export function renderMarkdown(receipt: Receipt): string {
+export function renderMarkdown(receipt: Receipt, m: Messages): string {
   const mark = receipt.mark ? ` (${receipt.mark})` : '';
+  const [lineCol, tokenCol, rateCol, amountCol] = m.receipt.mdCols.split(' | ');
   const rows = receipt.lines
     .map(
       (line) =>
         `| ${mdCell(line.label)} | ${formatTokens(line.tokens)} | ${line.rate ?? '—'} | ${line.amount} |`,
     )
     .join('\n');
+  const [modelCol, totalCol, againstCol] = m.receipt.mdCompareCols.split(' | ');
   const compares =
     receipt.compares.length === 0
       ? ''
       : [
           '',
-          '## What this would have cost',
+          `## ${m.receipt.mdCompare}`,
           '',
-          '| Model | Total | Against this check |',
+          `| ${modelCol} | ${totalCol} | ${againstCol} |`,
           '| --- | ---: | --- |',
           ...receipt.compares.map((compare) => {
             const name = compare.mark ? `${compare.name} (${compare.mark})` : compare.name;
@@ -237,7 +288,7 @@ export function renderMarkdown(receipt: Receipt): string {
   return [
     '# token-tab',
     '',
-    `Guest check ${receipt.checkNo} · ${receipt.dateLabel}`,
+    fill(m.receipt.mdGuest, { no: receipt.checkNo, date: receipt.dateLabel }),
     '',
     `**${mdCell(receipt.modelName)}**${mark}`,
     '',
@@ -245,16 +296,16 @@ export function renderMarkdown(receipt: Receipt): string {
     '',
     receipt.guest,
     '',
-    '| Line | Tokens | USD / 1M | Amount |',
+    `| ${lineCol} | ${tokenCol} | ${rateCol} | ${amountCol} |`,
     '| --- | ---: | ---: | ---: |',
     rows,
     '',
-    `**Total ${receipt.total}**`,
+    `**${fill(m.receipt.mdTotal, { total: receipt.total })}**`,
     compares,
     '',
     notes,
     '',
-    'Not an invoice.',
+    m.receipt.mdNotInvoice,
     '',
   ].join('\n');
 }
@@ -303,9 +354,7 @@ function svgText(options: {
   mono?: boolean;
   spacing?: string;
 }): string {
-  const family = options.mono
-    ? "JetBrains Mono, 'Liberation Mono', ui-monospace, monospace"
-    : "Fraunces, 'Liberation Serif', Georgia, serif";
+  const family = options.mono ? MONO : FONT;
   const style = [
     `font-family: ${family}`,
     `font-size: ${options.size}px`,
@@ -324,20 +373,23 @@ function rule(y: number, dashed = false): string {
   return `<line x1="${LEFT}" y1="${y}" x2="${RIGHT}" y2="${y}" stroke="#1c140e" stroke-width="${dashed ? 1 : 1.4}"${dash}/>`;
 }
 
-export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string; width: number; height: number } {
+const FONT = "Fraunces, 'Noto Sans CJK SC', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', 'Droid Sans Fallback', 'Liberation Serif', Georgia, serif";
+const MONO = "'JetBrains Mono', 'Noto Sans CJK SC', 'Noto Sans SC', 'WenQuanYi Micro Hei Mono', 'PingFang SC', 'Microsoft YaHei', ui-monospace, monospace";
+
+export function renderReceiptSvg(receipt: Receipt, m: Messages, fontCss = ''): { svg: string; width: number; height: number } {
   const body: string[] = [];
   let y = 46;
   body.push(
     svgText({
       x: CENTER,
       y,
-      text: 'GUEST CHECK',
+      text: m.receipt.guestCheck,
       size: 12,
       weight: 500,
       mono: true,
       anchor: 'middle',
       fill: '#3f2e24',
-      spacing: '0.28em',
+      spacing: /[\u3400-\u9fff]/.test(m.receipt.guestCheck) ? '0.12em' : '0.28em',
     }),
   );
   y += 40;
@@ -347,7 +399,7 @@ export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string;
     svgText({
       x: CENTER,
       y,
-      text: `No. ${receipt.checkNo}   ·   ${receipt.dateLabel}`,
+      text: fill(m.receipt.numberLine, { no: receipt.checkNo, date: receipt.dateLabel }),
       size: 16,
       italic: true,
       anchor: 'middle',
@@ -359,7 +411,7 @@ export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string;
   y += 18;
   body.push(rule(y), rule(y + 4));
   y += 32;
-  for (const line of wrapText(receipt.modelName, 32)) {
+  for (const line of wrapFor(receipt.modelName, 32)) {
     body.push(svgText({ x: LEFT, y, text: line, size: 22, weight: 600 }));
     y += 28;
   }
@@ -384,7 +436,8 @@ export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string;
   body.push(rule(y, true));
   y += 22;
   for (const line of receipt.lines) {
-    body.push(svgText({ x: LEFT, y, text: line.label.toUpperCase(), size: 13, weight: 500, mono: true }));
+    const shown = localeOf(m) === 'en' ? line.label.toUpperCase() : line.label;
+    body.push(svgText({ x: LEFT, y, text: shown, size: 13, weight: 500, mono: true }));
     body.push(
       svgText({
         x: RIGHT,
@@ -403,7 +456,7 @@ export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string;
   }
   body.push(rule(y), rule(y + 4));
   y += 28;
-  body.push(svgText({ x: LEFT, y, text: 'TOTAL', size: 13, weight: 500, mono: true, spacing: '0.16em', fill: '#3f2e24' }));
+  body.push(svgText({ x: LEFT, y, text: m.receipt.total, size: 13, weight: 500, mono: true, spacing: '0.16em', fill: '#3f2e24' }));
   y += 42;
   body.push(svgText({ x: RIGHT, y, text: receipt.total, size: 36, italic: true, weight: 700, anchor: 'end' }));
   y += 18;
@@ -414,7 +467,7 @@ export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string;
       svgText({
         x: LEFT,
         y,
-        text: 'WHAT THIS WOULD HAVE COST',
+        text: m.receipt.wouldCost,
         size: 12,
         weight: 500,
         mono: true,
@@ -436,7 +489,7 @@ export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string;
   body.push(rule(y, true));
   y += 20;
   for (const note of receipt.footnotes) {
-    for (const line of wrapText(note, 58)) {
+    for (const line of wrapFor(note, 58)) {
       body.push(svgText({ x: LEFT, y, text: line, size: 11, fill: '#3a2b22' }));
       y += 15;
     }
@@ -447,7 +500,7 @@ export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string;
     svgText({
       x: CENTER,
       y,
-      text: 'token-tab   ·   not an invoice',
+      text: m.receipt.footer,
       size: 11,
       mono: true,
       anchor: 'middle',
@@ -459,15 +512,16 @@ export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string;
   const height = y;
   const safeCss = fontCss.replace(/<\/style/gi, '<\\/style');
   const style = safeCss ? `<style>${safeCss}</style>` : '';
+  const stampWide = m.receipt.stamp.length > 3;
   const stamp = `
-    <g transform="rotate(-14 438 78)">
-      <rect x="368" y="58" width="132" height="40" fill="none" stroke="#b43324" stroke-width="2"/>
-      <text x="434" y="84" text-anchor="middle" style="font-family: Fraunces, 'Liberation Serif', Georgia, serif; font-size: 16px; font-weight: 700; letter-spacing: 0.16em; fill: #b43324;">ESTIMATE</text>
+    <g transform="rotate(-14 ${stampWide ? 438 : 452} 78)">
+      <rect x="${stampWide ? 368 : 408}" y="58" width="${stampWide ? 132 : 88}" height="40" fill="none" stroke="#b43324" stroke-width="2"/>
+      <text x="${stampWide ? 434 : 452}" y="84" text-anchor="middle" style="font-family: ${FONT}; font-size: 16px; font-weight: 700; letter-spacing: ${stampWide ? '0.16em' : '0.2em'}; fill: #b43324;">${escapeXml(m.receipt.stamp)}</text>
     </g>`;
   const svg = `<?xml version="1.0" encoding="UTF-8"?>
 <svg id="receipt" xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${height}" viewBox="0 0 ${WIDTH} ${height}">
-  <title id="tt-title">token-tab guest check ${escapeXml(receipt.checkNo)}, total ${escapeXml(receipt.total)}</title>
-  <desc id="tt-desc">${escapeXml(`${receipt.modelName}. ${receipt.total}. ${INVOICE_NOTE}`)}</desc>
+  <title id="tt-title">${escapeXml(fill(m.receipt.svgTitle, { no: receipt.checkNo, total: receipt.total }))}</title>
+  <desc id="tt-desc">${escapeXml(`${receipt.modelName}. ${receipt.total}. ${m.receipt.invoice}`)}</desc>
   ${style}
   <rect width="${WIDTH}" height="${height}" fill="#f3ead7"/>
   <pattern id="tt-lines" width="8" height="28" patternUnits="userSpaceOnUse">
@@ -484,19 +538,19 @@ export function renderReceiptSvg(receipt: Receipt, fontCss = ''): { svg: string;
   return { svg, width: WIDTH, height };
 }
 
-export function renderErrorSvg(message: string): { svg: string; width: number; height: number } {
+export function renderErrorSvg(message: string, m: Messages): { svg: string; width: number; height: number } {
   const receipt: Receipt = {
     checkNo: '----',
-    dateLabel: 'Undated',
-    guest: 'The order needs a fix',
-    modelName: 'No check yet',
+    dateLabel: m.receipt.undated,
+    guest: m.receipt.orderFix,
+    modelName: m.receipt.noCheck,
     mark: '',
     tier: message,
     lines: [],
     total: '$0.00',
     totalMicro: 0n,
     compares: [],
-    footnotes: [INVOICE_NOTE],
+    footnotes: [m.receipt.invoice],
   };
-  return renderReceiptSvg(receipt);
+  return renderReceiptSvg(receipt, m);
 }

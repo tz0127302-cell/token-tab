@@ -24,7 +24,7 @@ describe('usage JSON', () => {
     });
     expect(parsed.modelHint).toBe('gpt-6.2-sol-2026-11-01');
     expect(parsed.reasoningTokens).toBe(220);
-    expect(parsed.notes.join(' ')).toMatch(/not added again/i);
+    expect(parsed.notes).toEqual([]);
   });
 
   it('reads OpenAI Responses usage and a code fence', () => {
@@ -56,7 +56,7 @@ describe('usage JSON', () => {
     expect(parsed.family).toBe('anthropic');
     expect(parsed.counts.cacheWrite5m).toBe(7);
     expect(parsed.counts.cached).toBe(3);
-    expect(parsed.notes.join(' ')).toMatch(/5-minute/);
+    expect(parsed.notes).toContainEqual({ id: 'cache-5m' });
   });
 
   it('does not subtract generic cached tokens from input', () => {
@@ -65,7 +65,7 @@ describe('usage JSON', () => {
     expect(parsed.counts.input).toBe(2000);
     expect(parsed.counts.cached).toBe(100);
     expect(parsed.counts.output).toBe(600);
-    expect(parsed.notes.join(' ')).toMatch(/not subtracted/i);
+    expect(parsed.notes).toContainEqual({ id: 'generic-cache' });
   });
 
   it('reads the shipped OpenAI example', () => {
@@ -86,7 +86,7 @@ describe('usage JSON', () => {
     }));
     expect(parsed.counts.cacheWrite5m).toBe(4);
     expect(parsed.counts.cacheWrite1h).toBe(1);
-    expect(parsed.notes.join(' ')).toMatch(/disagreed/);
+    expect(parsed.notes).toContainEqual({ id: 'cache-disagree' });
   });
 
   it('rejects a cached subset larger than the OpenAI prompt', () => {

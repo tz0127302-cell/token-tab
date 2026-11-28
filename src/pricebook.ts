@@ -1,4 +1,5 @@
 import { canonicalUsd, parseOptionalUsd, parseUsdToMicro } from './money';
+import type { NoteCode } from './notes';
 import type { TokenCounts } from './tokens';
 
 /**
@@ -472,7 +473,7 @@ export function resolveModelHint(
   counts: TokenCounts,
   models: readonly ModelSpec[],
   isoDate: string,
-): { id: string; note: string } | null {
+): { id: string; notes: NoteCode[] } | null {
   const matches = models.filter(
     (model) => hintMatches(hint, model.apiId) || (model.aliases ?? []).some((alias) => hintMatches(hint, alias)),
   );
@@ -484,7 +485,7 @@ export function resolveModelHint(
   if (!chosen) return null;
 
   let id = chosen.id;
-  let note = `Check set to ${chosen.name} from the JSON model field.`;
+  const notes: NoteCode[] = [{ id: 'selected', modelId: chosen.id }];
 
   if (id === 'anthropic-claude-haiku-5-5') {
     const prompt = counts.input + counts.cached + counts.cacheWrite5m + counts.cacheWrite1h;
@@ -492,17 +493,17 @@ export function resolveModelHint(
       const long = models.find((model) => model.id === 'anthropic-claude-haiku-5-5-long');
       if (long) {
         id = long.id;
-        note =
-          'Prompt length including cache reads and writes is over 100K tokens, so the check uses Claude Haiku 5.5 over-100K rates.';
+        notes.length = 0;
+        notes.push({ id: 'haiku-long' });
       }
     }
   }
 
   if (id === 'deepseek-flash-offpeak' || id === 'deepseek-v4-pro-offpeak') {
-    note += ' Peak versus off-peak depends on the request clock; this matched the off-peak row.';
+    notes.push({ id: 'deepseek-offpeak' });
   }
 
-  return { id, note };
+  return { id, notes };
 }
 
 export function findModel(models: readonly ModelSpec[], id: string): ModelSpec | undefined {

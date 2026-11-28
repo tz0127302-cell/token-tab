@@ -7,6 +7,3 @@ export function estimateTokensFromText(text: string): number {
   if (codePoints === 0) return 0;
   return Math.ceil(codePoints / 4);
 }
-
-export const HEURISTIC_LABEL =
-  'Estimated by counting Unicode code points and dividing by 4, rounded up. This is a rough stand-in for a tokenizer, not a billing count.';

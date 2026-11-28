@@ -17,10 +17,13 @@ export function todayIso(now = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
-export function formatLongDate(iso: string): string {
-  if (!isIsoDate(iso)) return 'Undated';
-  const [, month, day] = iso.split('-');
-  return `${Number(day)} ${MONTHS[Number(month) - 1]} ${iso.slice(0, 4)}`;
+export function formatLongDate(iso: string, locale: 'en' | 'zh-Hans' = 'en'): string {
+  if (!isIsoDate(iso)) return locale === 'zh-Hans' ? '未注明日期' : 'Undated';
+  const year = iso.slice(0, 4);
+  const month = Number(iso.slice(5, 7));
+  const day = Number(iso.slice(8, 10));
+  if (locale === 'zh-Hans') return `${year}年${month}月${day}日`;
+  return `${day} ${MONTHS[month - 1]} ${year}`;
 }
 
 export function formatCheckNo(iso: string): string {

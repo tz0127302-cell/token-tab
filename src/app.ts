@@ -2,7 +2,12 @@ import { formatLongDate, isIsoDate, todayIso } from './dates';
 import { escapeXml } from './escape';
 import { estimateTokensFromText } from './estimate';
 import { receiptFontCss } from './fonts';
+import { fill } from './i18n/catalog';
+import { en, type Messages } from './i18n/en';
+import { zhHans } from './i18n/zh-Hans';
+import { readSavedLocale, resolveLocale, writeLocale, type Locale } from './i18n/locale';
 import { MoneyParseError, formatMicroUsd } from './money';
+import type { NoteCode } from './notes';
 import { downloadBlob, svgToPngBlob } from './png';
 import {
   PRICEBOOK,
@@ -17,13 +22,48 @@ import {
   type PriceOverride,
   type Provider,
 } from './pricebook';
-import { UsageParseError, parseUsageJson } from './parseUsage';
+import { UsageParseError, parseUsageJson, type UsageErrorCode } from './parseUsage';
 import { buildReceipt, renderErrorSvg, renderMarkdown, renderPlain, renderReceiptSvg, type BuiltModel, type Receipt } from './receipt';
-import { EXAMPLES, SAMPLE_COMPARE, SAMPLE_COUNTS, SAMPLE_GUEST, SAMPLE_PRIMARY } from './sample';
+import { EXAMPLES, SAMPLE_COMPARE, SAMPLE_COUNTS, SAMPLE_PRIMARY } from './sample';
 import { loadPersisted, savePersisted, type Persisted, type SessionState } from './storage';
 import { jsonOrigins, parseTokenField, typedOrigins, type TokenCounts, type TokenOrigins } from './tokens';
 
 type Filter = 'All' | Provider;
+type StatusCode =
+  | ''
+  | 'heuristicEmpty'
+  | 'heuristicApplied'
+  | 'copiedPlain'
+  | 'copiedMd'
+  | 'svgSaved'
+  | 'pngSaved'
+  | 'pngFail'
+  | 'clipboard'
+  | 'drawingPng'
+  | 'preparingSvg';
+type MoneyCode = '' | 'format' | 'negative' | 'other';
+type AddCode = '' | 'name' | 'format' | 'negative' | 'other';
+type JsonCode = '' | 'family' | UsageErrorCode | 'other';
+
+const catalogs: Record<Locale, Messages> = { en, 'zh-Hans': zhHans };
+
+function browserLanguages(): string[] {
+  if (typeof navigator === 'undefined') return [];
+  if (navigator.languages && navigator.languages.length > 0) return [...navigator.languages];
+  return navigator.language ? [navigator.language] : [];
+}
+
+function initialLocale(): Locale {
+  try {
+    return resolveLocale(readSavedLocale(localStorage), browserLanguages());
+  } catch {
+    return resolveLocale(null, browserLanguages());
+  }
+}
+
+function isSampleGuest(note: string): boolean {
+  return note === en.sample.guest || note === zhHans.sample.guest;
+}
 
 interface Draft {
   input: string;
@@ -43,15 +83,18 @@ interface State {
   promptText: string;
   completionText: string;
   jsonText: string;
-  jsonMessage: string;
+  jsonCode: JsonCode;
+  jsonFamily: string;
+  jsonField: string;
   jsonTone: 'idle' | 'ok' | 'bad';
   note: string;
+  locale: Locale;
   tabDate: string;
   primaryId: string;
   compareIds: string[];
   sample: boolean;
   reasoningTokens: number | null;
-  extraNotes: string[];
+  extraNotes: NoteCode[];
   provider: Filter;
   query: string;
   openWrites: boolean;
@@ -59,12 +102,12 @@ interface State {
   openJson: boolean;
   editingId: string | null;
   draft: Draft | null;
-  editorError: string;
+  editorCode: MoneyCode;
   adding: boolean;
   addDraft: Draft & { name: string };
-  addError: string;
+  addCode: AddCode;
   confirmReset: boolean;
-  copyStatus: string;
+  statusCode: StatusCode;
   fallbackText: string;
   selectFallback: boolean;
   overrides: Record<string, PriceOverride>;
@@ -83,7 +126,7 @@ function emptyDraft(): Draft {
   return { input: '', cached: '', output: '', cacheWrite5m: '', cacheWrite1h: '' };
 }
 
-function sampleState(): Pick<
+function sampleState(locale: Locale): Pick<
   State,
   | 'inputTokens'
   | 'cachedTokens'
@@ -105,7 +148,7 @@ function sampleState(): Pick<
     cacheWrite5m: '',
     cacheWrite1h: '',
     origins: typedOrigins(),
-    note: SAMPLE_GUEST,
+    note: catalogs[locale].sample.guest,
     primaryId: SAMPLE_PRIMARY,
     compareIds: [...SAMPLE_COMPARE],
     sample: true,
@@ -125,9 +168,12 @@ function fromSession(session: SessionState, overrides: Record<string, PriceOverr
     promptText: session.promptText,
     completionText: session.completionText,
     jsonText: session.jsonText,
-    jsonMessage: '',
+    jsonCode: '',
+    jsonFamily: '',
+    jsonField: '',
     jsonTone: 'idle',
-    note: session.note,
+    locale: initialLocale(),
+    note: isSampleGuest(session.note) ? catalogs[initialLocale()].sample.guest : session.note,
     tabDate: session.tabDate || todayIso(),
     primaryId: session.primaryId,
     compareIds: session.compareIds,
@@ -141,12 +187,12 @@ function fromSession(session: SessionState, overrides: Record<string, PriceOverr
     openJson: session.jsonText !== '',
     editingId: null,
     draft: null,
-    editorError: '',
+    editorCode: '',
     adding: false,
     addDraft: { ...emptyDraft(), name: '' },
-    addError: '',
+    addCode: '',
     confirmReset: false,
-    copyStatus: '',
+    statusCode: '',
     fallbackText: '',
     selectFallback: false,
     overrides,
@@ -156,15 +202,19 @@ function fromSession(session: SessionState, overrides: Record<string, PriceOverr
 
 function initialState(): State {
   const stored = loadPersisted();
+  const locale = initialLocale();
   if (stored?.session) return fromSession(stored.session, stored.overrides, stored.custom);
-  const sample = sampleState();
+  const sample = sampleState(locale);
   return {
     ...sample,
     promptText: '',
     completionText: '',
     jsonText: '',
-    jsonMessage: '',
+    jsonCode: '',
+    jsonFamily: '',
+    jsonField: '',
     jsonTone: 'idle',
+    locale,
     tabDate: todayIso(),
     provider: 'All',
     query: '',
@@ -173,12 +223,12 @@ function initialState(): State {
     openJson: false,
     editingId: null,
     draft: null,
-    editorError: '',
+    editorCode: '',
     adding: false,
     addDraft: { ...emptyDraft(), name: '' },
-    addError: '',
+    addCode: '',
     confirmReset: false,
-    copyStatus: '',
+    statusCode: '',
     fallbackText: '',
     selectFallback: false,
     overrides: stored?.overrides ?? {},
@@ -189,6 +239,43 @@ function initialState(): State {
 let state: State = initialState();
 let root: HTMLElement | null = null;
 let copyTick = 0;
+
+function M(): Messages {
+  return catalogs[state.locale];
+}
+
+function applyChrome(): void {
+  const copy = M();
+  document.documentElement.lang = state.locale;
+  document.title = copy.meta.title;
+  const description = document.querySelector('meta[name="description"]');
+  if (description) description.setAttribute('content', copy.meta.description);
+  const skip = document.querySelector('.skip');
+  if (skip) skip.textContent = copy.nav.skip;
+}
+
+function modelName(spec: ModelSpec): string {
+  if (!spec.verified) return spec.name;
+  const row = (M().models as Record<string, { name: string } | undefined>)[spec.id];
+  return row?.name ?? spec.name;
+}
+
+function modelTier(spec: ModelSpec): string {
+  if (!spec.verified) return M().custom.tier;
+  const row = (M().models as Record<string, { tier: string } | undefined>)[spec.id];
+  return row?.tier ?? spec.tier;
+}
+
+function modelNote(spec: ModelSpec): string {
+  if (!spec.verified) return M().custom.note;
+  const row = (M().models as Record<string, { note: string } | undefined>)[spec.id];
+  return row?.note ?? spec.note;
+}
+
+function sourceText(spec: ModelSpec): string {
+  if (!spec.sourceUrl) return M().custom.source;
+  return spec.sourceLabel;
+}
 
 function allModels(): ModelSpec[] {
   return [...PRICEBOOK, ...state.custom];
@@ -237,17 +324,18 @@ function resolveBuilt(id: string): BuiltModel | null {
 }
 
 function readCounts(): { ok: true; counts: TokenCounts } | { ok: false; error: string } {
+  const copy = M();
   const fields = [
-    ['Cache-miss input', state.inputTokens],
-    ['Cache-hit input', state.cachedTokens],
-    ['Output', state.outputTokens],
-    ['5-minute cache write', state.cacheWrite5m],
-    ['1-hour cache write', state.cacheWrite1h],
+    [copy.fields.input, state.inputTokens],
+    [copy.fields.cached, state.cachedTokens],
+    [copy.fields.output, state.outputTokens],
+    [copy.fields.write5, state.cacheWrite5m],
+    [copy.fields.write1, state.cacheWrite1h],
   ] as const;
   const values: number[] = [];
   for (const [label, raw] of fields) {
     const parsed = parseTokenField(raw);
-    if (!parsed.ok) return { ok: false, error: `${label}: ${parsed.error}` };
+    if (!parsed.ok) return { ok: false, error: `${label}: ${copy.tokenErrors[parsed.error]}` };
     values.push(parsed.value);
   }
   return {
@@ -267,37 +355,40 @@ function current(): { ok: true; receipt: Receipt } | { ok: false; error: string 
   const counts = readCounts();
   if (!counts.ok) return counts;
   const primary = resolveBuilt(state.primaryId);
-  if (!primary) return { ok: false, error: 'Pick a model for this check.' };
+  if (!primary) return { ok: false, error: M().receipt.noCheck };
   const compares = state.compareIds
     .map((id) => resolveBuilt(id))
     .filter((model): model is BuiltModel => model != null);
   try {
     return {
       ok: true,
-      receipt: buildReceipt({
-        counts: counts.counts,
-        origins: state.origins,
-        guest: state.note,
-        isoDate: state.tabDate,
-        primary,
-        compares,
-        reasoningTokens: state.reasoningTokens,
-        extraNotes: state.extraNotes,
-      }),
+      receipt: buildReceipt(
+        {
+          counts: counts.counts,
+          origins: state.origins,
+          guest: state.note,
+          isoDate: state.tabDate,
+          primary,
+          compares,
+          reasoningTokens: state.reasoningTokens,
+          extraNotes: state.extraNotes,
+        },
+        M(),
+      ),
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Could not price this check.';
+    const message = error instanceof Error ? error.message : M().receipt.couldNotPrice;
     return { ok: false, error: message };
   }
 }
 
-function flash(message: string): void {
+function flash(code: StatusCode): void {
   const tick = ++copyTick;
-  state.copyStatus = message;
+  state.statusCode = code;
   render();
   window.setTimeout(() => {
     if (copyTick !== tick) return;
-    state.copyStatus = '';
+    state.statusCode = '';
     render();
   }, 2600);
 }
@@ -318,21 +409,62 @@ function visibleModels(): ModelSpec[] {
 
 function fieldError(raw: string): string {
   const parsed = parseTokenField(raw);
-  return parsed.ok ? '' : parsed.error;
+  return parsed.ok ? '' : M().tokenErrors[parsed.error];
 }
 
 function rateSummary(spec: ModelSpec): string {
+  const copy = M();
   const rates = ratesOf(spec);
-  const cached = rates.cached == null ? 'no cache-hit rate' : `${formatMicroUsd(rates.cached)} hit`;
+  const cached = rates.cached == null ? copy.card.noHit : fill(copy.card.hit, { rate: formatMicroUsd(rates.cached) });
   const writes = [
-    rates.cacheWrite5m == null ? '' : `${formatMicroUsd(rates.cacheWrite5m)} 5m write`,
-    rates.cacheWrite1h == null ? '' : `${formatMicroUsd(rates.cacheWrite1h)} 1h write`,
+    rates.cacheWrite5m == null ? '' : fill(copy.card.write5, { rate: formatMicroUsd(rates.cacheWrite5m) }),
+    rates.cacheWrite1h == null ? '' : fill(copy.card.write1, { rate: formatMicroUsd(rates.cacheWrite1h) }),
   ].filter(Boolean);
-  return [`${formatMicroUsd(rates.input)} in`, cached, `${formatMicroUsd(rates.output)} out`, ...writes].join(' · ');
+  return [fill(copy.card.in, { rate: formatMicroUsd(rates.input) }), cached, fill(copy.card.out, { rate: formatMicroUsd(rates.output) }), ...writes].join(' · ');
+}
+
+function statusText(): string {
+  const code = state.statusCode;
+  if (!code) return '';
+  return M().status[code];
+}
+
+function jsonStatusText(): string {
+  const copy = M();
+  if (state.jsonCode === 'family') {
+    const family = state.jsonFamily === 'generic' ? copy.parse.familyGeneric : state.jsonFamily;
+    return fill(copy.parse.readFamily, { family });
+  }
+  if (state.jsonCode === 'notInteger') return fill(copy.parse.notInteger, { field: state.jsonField });
+  if (state.jsonCode === 'empty') return copy.parse.empty;
+  if (state.jsonCode === 'invalid') return copy.parse.invalid;
+  if (state.jsonCode === 'noUsage') return copy.parse.noUsage;
+  if (state.jsonCode === 'cachedExceeds') return copy.parse.cachedExceeds;
+  if (state.jsonCode === 'other') return copy.parse.other;
+  return '';
+}
+
+function moneyText(code: MoneyCode): string {
+  if (code === 'format') return M().money.format;
+  if (code === 'negative') return M().money.negative;
+  if (code === 'other') return M().money.other;
+  return '';
+}
+
+function addText(code: AddCode): string {
+  if (code === 'name') return M().add.nameRequired;
+  if (code === 'format' || code === 'negative' || code === 'other') return moneyText(code);
+  return '';
+}
+
+function moneyCode(error: unknown): MoneyCode {
+  if (error instanceof MoneyParseError && (error.code === 'format' || error.code === 'negative')) return error.code;
+  return 'other';
 }
 
 function render(): void {
   if (!root) return;
+  applyChrome();
   const active = document.activeElement;
   const typing = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
   const activeId = typing ? active.id : '';
@@ -358,129 +490,136 @@ function render(): void {
 
 function view(): string {
   ensureSelection();
+  const copy = M();
   const built = current();
-  const drawn = built.ok ? renderReceiptSvg(built.receipt) : renderErrorSvg(built.error);
-  const live = built.ok ? `Total ${built.receipt.total} for ${built.receipt.modelName}.` : built.error;
+  const drawn = built.ok ? renderReceiptSvg(built.receipt, copy) : renderErrorSvg(built.error, copy);
+  const live = built.ok ? fill(copy.live.total, { total: built.receipt.total, name: built.receipt.modelName }) : built.error;
   const promptPoints = Array.from(state.promptText).length;
   const completionPoints = Array.from(state.completionText).length;
   return `
     <div class="shell">
       <header class="head noprint">
-        <p class="kicker"><span>No. ${escapeXml(isIsoDate(state.tabDate) ? state.tabDate.slice(5).replace('-', '') : '----')}</span><span>Prices as of 28 Nov 2026</span><span>Stays on this device</span></p>
+        <div class="topbar">
+          <p class="kicker"><span>${escapeXml(fill(copy.kicker.no, { no: isIsoDate(state.tabDate) ? state.tabDate.slice(5).replace('-', '') : '----' }))}</span><span>${escapeXml(copy.kicker.prices)}</span><span>${escapeXml(copy.kicker.stays)}</span></p>
+          <div class="lang" role="group" aria-label="${escapeXml(copy.lang.label)}">
+            <button type="button" data-action="locale" data-locale="zh-Hans" aria-pressed="${state.locale === 'zh-Hans' ? 'true' : 'false'}">中文</button>
+            <button type="button" data-action="locale" data-locale="en" aria-pressed="${state.locale === 'en' ? 'true' : 'false'}">English</button>
+          </div>
+        </div>
         <h1>token<span>-tab</span></h1>
-        <p class="lede">On 26 and 27 November 2026, DeepSeek started testing a slip that shows the tokens and the API-priced estimate for a single turn. token-tab is that guest check for any model. The arithmetic runs in this browser. Nothing is uploaded.</p>
+        <p class="lede">${escapeXml(copy.lede)}</p>
       </header>
       <section class="order noprint" aria-labelledby="order-title">
         <div class="panel">
-          <p class="eyebrow" id="order-title">01 — The order</p>
-          ${state.sample ? `<p class="banner">These counts are the turn described in 27 Nov 2026 reports: about 185,000 cache-hit tokens, 12,000 cache-miss tokens, and 1,470 output tokens, priced here on the USD off-peak Flash card. They are a sample, not your usage, until you replace them.</p>` : ''}
+          <p class="eyebrow" id="order-title">${escapeXml(copy.order.title)}</p>
+          ${state.sample ? `<p class="banner">${escapeXml(copy.order.banner)}</p>` : ''}
           <div class="row-3">
-            ${tokenField('in-input', 'inputTokens', 'Input, cache miss', state.inputTokens, 'Tokens billed at the full input rate.')}
-            ${tokenField('in-cached', 'cachedTokens', 'Input, cache hit', state.cachedTokens, 'Not included again in the miss.')}
-            ${tokenField('in-output', 'outputTokens', 'Output', state.outputTokens, 'Includes reasoning tokens when the provider bills them as output.')}
+            ${tokenField('in-input', 'inputTokens', copy.fields.input, state.inputTokens, copy.fields.inputHint)}
+            ${tokenField('in-cached', 'cachedTokens', copy.fields.cached, state.cachedTokens, copy.fields.cachedHint)}
+            ${tokenField('in-output', 'outputTokens', copy.fields.output, state.outputTokens, copy.fields.outputHint)}
           </div>
-          <p class="help" id="count-help">Typed input is the cache miss, not an OpenAI prompt total. If the log has one prompt total plus a cached subset, paste the JSON and this page will split it.</p>
+          <p class="help" id="count-help">${escapeXml(copy.order.help)}</p>
           <details class="fold" id="fold-writes" ${state.openWrites ? 'open' : ''}>
-            <summary>Cache writes</summary>
+            <summary>${escapeXml(copy.order.writes)}</summary>
             <div class="row-2">
-              ${tokenField('in-w5', 'cacheWrite5m', '5-minute write', state.cacheWrite5m, 'Anthropic ephemeral_5m, or a single cache_creation total.')}
-              ${tokenField('in-w1', 'cacheWrite1h', '1-hour write', state.cacheWrite1h, 'Anthropic ephemeral_1h. Left off the check when the count is 0.')}
+              ${tokenField('in-w5', 'cacheWrite5m', copy.fields.write5, state.cacheWrite5m, copy.fields.write5Hint)}
+              ${tokenField('in-w1', 'cacheWrite1h', copy.fields.write1, state.cacheWrite1h, copy.fields.write1Hint)}
             </div>
           </details>
           <div class="meta">
             <label class="field">
-              <span>Table note</span>
+              <span>${escapeXml(copy.order.tableNote)}</span>
               <input id="guest-note" data-field="note" maxlength="80" autocomplete="off" value="${escapeXml(state.note)}" />
             </label>
             <label class="field">
-              <span>Check date</span>
+              <span>${escapeXml(copy.order.checkDate)}</span>
               <input id="tab-date" data-field="tabDate" type="date" value="${escapeXml(isIsoDate(state.tabDate) ? state.tabDate : '')}" />
             </label>
-            <button type="button" data-action="today">Today</button>
+            <button type="button" data-action="today">${escapeXml(copy.order.today)}</button>
           </div>
           <div class="actions">
-            <button type="button" data-action="load-sample">Load the 27 Nov sample</button>
-            <button type="button" data-action="clear-counts">Clear counts</button>
+            <button type="button" data-action="load-sample">${escapeXml(copy.order.loadSample)}</button>
+            <button type="button" data-action="clear-counts">${escapeXml(copy.order.clear)}</button>
           </div>
           <details class="fold" id="fold-heuristic" ${state.openHeuristic ? 'open' : ''}>
-            <summary>Estimate tokens from text</summary>
-            <p class="help">Heuristic only: Unicode code points ÷ 4, rounded up. It is not the provider tokenizer and it is not how you are billed. Cache hits cannot be guessed from raw text.</p>
+            <summary>${escapeXml(copy.order.heuristicSummary)}</summary>
+            <p class="help">${escapeXml(copy.order.heuristicHelp)}</p>
             <div class="row-2">
               <label class="field">
-                <span>Prompt text · ${promptPoints} code points · about ${estimateTokensFromText(state.promptText)} tokens</span>
+                <span>${escapeXml(fill(copy.order.prompt, { points: promptPoints, tokens: estimateTokensFromText(state.promptText) }))}</span>
                 <textarea id="prompt-text" data-field="promptText" maxlength="20000" spellcheck="false">${escapeXml(state.promptText)}</textarea>
               </label>
               <label class="field">
-                <span>Completion text · ${completionPoints} code points · about ${estimateTokensFromText(state.completionText)} tokens</span>
+                <span>${escapeXml(fill(copy.order.completion, { points: completionPoints, tokens: estimateTokensFromText(state.completionText) }))}</span>
                 <textarea id="completion-text" data-field="completionText" maxlength="20000" spellcheck="false">${escapeXml(state.completionText)}</textarea>
               </label>
             </div>
-            <button type="button" data-action="apply-heuristic">Use heuristic counts</button>
+            <button type="button" data-action="apply-heuristic">${escapeXml(copy.order.useHeuristic)}</button>
           </details>
           <details class="fold" id="fold-json" ${state.openJson ? 'open' : ''}>
-            <summary>Paste usage JSON</summary>
-            <p class="help">Accepts an OpenAI chat or Responses usage object, an Anthropic usage object (including cache reads and writes), or <code>{input_tokens, output_tokens}</code>. A <code>model</code> field selects a matching row. Generic <code>input_tokens</code> are the cache miss and are not subtracted from.</p>
+            <summary>${escapeXml(copy.order.jsonSummary)}</summary>
+            <p class="help">${escapeXml(copy.order.jsonHelp)}</p>
             <label class="field">
-              <span>Usage JSON</span>
+              <span>${escapeXml(copy.order.jsonLabel)}</span>
               <textarea id="json-text" data-field="jsonText" maxlength="100000" spellcheck="false">${escapeXml(state.jsonText)}</textarea>
             </label>
             <div class="actions">
-              <button type="button" data-action="parse-json">Read usage</button>
-              <button type="button" data-action="fill-example" data-example="openai">OpenAI example</button>
-              <button type="button" data-action="fill-example" data-example="anthropic">Anthropic example</button>
-              <button type="button" data-action="fill-example" data-example="generic">Generic example</button>
+              <button type="button" data-action="parse-json">${escapeXml(copy.order.read)}</button>
+              <button type="button" data-action="fill-example" data-example="openai">${escapeXml(copy.order.exampleOpenai)}</button>
+              <button type="button" data-action="fill-example" data-example="anthropic">${escapeXml(copy.order.exampleAnthropic)}</button>
+              <button type="button" data-action="fill-example" data-example="generic">${escapeXml(copy.order.exampleGeneric)}</button>
             </div>
-            ${state.jsonMessage ? `<p class="msg ${state.jsonTone}" role="status">${escapeXml(state.jsonMessage)}</p>` : ''}
+            ${state.jsonCode ? `<p class="msg ${state.jsonTone}" role="status">${escapeXml(jsonStatusText())}</p>` : ''}
           </details>
         </div>
       </section>
-      <section class="slip-col" aria-label="Guest check">
+      <section class="slip-col" aria-label="${escapeXml(copy.slip.aria)}">
         <p class="sr-only" aria-live="polite">${escapeXml(live)}</p>
         <div class="slip-wrap">${drawn.svg}</div>
         <div class="exports noprint">
-          <button type="button" data-action="copy-text" ${built.ok ? '' : 'disabled'}>Copy plain text</button>
-          <button type="button" data-action="copy-md" ${built.ok ? '' : 'disabled'}>Copy Markdown</button>
-          <button type="button" data-action="download-svg" ${built.ok ? '' : 'disabled'}>Download SVG</button>
-          <button type="button" data-action="download-png" ${built.ok ? '' : 'disabled'}>Download PNG</button>
-          <button type="button" class="wide" data-action="print" ${built.ok ? '' : 'disabled'}>Print</button>
+          <button type="button" data-action="copy-text" ${built.ok ? '' : 'disabled'}>${escapeXml(copy.export.plain)}</button>
+          <button type="button" data-action="copy-md" ${built.ok ? '' : 'disabled'}>${escapeXml(copy.export.markdown)}</button>
+          <button type="button" data-action="download-svg" ${built.ok ? '' : 'disabled'}>${escapeXml(copy.export.svg)}</button>
+          <button type="button" data-action="download-png" ${built.ok ? '' : 'disabled'}>${escapeXml(copy.export.png)}</button>
+          <button type="button" class="wide" data-action="print" ${built.ok ? '' : 'disabled'}>${escapeXml(copy.export.print)}</button>
         </div>
-        ${state.copyStatus ? `<p class="status noprint" role="status">${escapeXml(state.copyStatus)}</p>` : ''}
+        ${state.statusCode ? `<p class="status noprint" role="status">${escapeXml(statusText())}</p>` : ''}
         ${
           state.fallbackText
-            ? `<label class="field noprint fallback"><span>Copy from here</span><textarea id="fallback-copy" readonly>${escapeXml(state.fallbackText)}</textarea></label>`
+            ? `<label class="field noprint fallback"><span>${escapeXml(copy.export.copyHere)}</span><textarea id="fallback-copy" readonly>${escapeXml(state.fallbackText)}</textarea></label>`
             : ''
         }
       </section>
       <section class="book noprint" aria-labelledby="book-title">
         <div class="panel">
-          <p class="eyebrow" id="book-title">02 — Price book</p>
-          <p class="help">USD per 1M tokens, copied on 28 Nov 2026 from the public cards linked on each row. Standard or global list rates only. Edit any figure; the change is saved in localStorage on this browser and marked EDITED. A row you add is marked UNVERIFIED and is not a published price.</p>
+          <p class="eyebrow" id="book-title">${escapeXml(copy.book.title)}</p>
+          <p class="help">${escapeXml(copy.book.intro)}</p>
           <fieldset class="filters">
-            <legend>Provider</legend>
+            <legend>${escapeXml(copy.book.provider)}</legend>
             ${(['All', 'OpenAI', 'Anthropic', 'Google', 'DeepSeek', 'Custom'] as const)
-              .map(
-                (provider) =>
-                  `<label><input type="radio" name="provider" value="${provider}" ${state.provider === provider ? 'checked' : ''}/> ${provider}</label>`,
-              )
+              .map((provider) => {
+                const label = provider === 'All' ? copy.providers.all : provider === 'Custom' ? copy.providers.custom : provider;
+                return `<label><input type="radio" name="provider" value="${provider}" ${state.provider === provider ? 'checked' : ''}/> ${escapeXml(label)}</label>`;
+              })
               .join('')}
           </fieldset>
           <label class="field">
-            <span>Find a row</span>
-            <input id="book-query" data-field="query" value="${escapeXml(state.query)}" autocomplete="off" placeholder="Astra, Haiku, off-peak" />
+            <span>${escapeXml(copy.book.find)}</span>
+            <input id="book-query" data-field="query" value="${escapeXml(state.query)}" autocomplete="off" placeholder="${escapeXml(copy.book.placeholder)}" />
           </label>
           <div class="actions">
-            <button type="button" data-action="compare-visible">Compare visible</button>
-            <button type="button" data-action="clear-compare">Clear comparisons</button>
-            <button type="button" data-action="start-add">Add a row</button>
+            <button type="button" data-action="compare-visible">${escapeXml(copy.book.compareVisible)}</button>
+            <button type="button" data-action="clear-compare">${escapeXml(copy.book.clearCompare)}</button>
+            <button type="button" data-action="start-add">${escapeXml(copy.book.addRow)}</button>
           </div>
           ${state.adding ? addForm() : ''}
           <div class="models">
-            ${visibleModels().map((model) => modelCard(model)).join('') || '<p class="help">No row matches that filter.</p>'}
+            ${visibleModels().map((model) => modelCard(model)).join('') || `<p class="help">${escapeXml(copy.book.noMatch)}</p>`}
           </div>
           ${
             state.confirmReset
-              ? `<div class="confirm"><p>Erase edited rates and custom rows on this browser? The published book stays.</p><button type="button" class="danger" data-action="confirm-reset">Erase saved rates</button><button type="button" data-action="cancel-reset">Keep them</button></div>`
-              : `<button type="button" class="texty" data-action="reset-book">Reset saved price book</button>`
+              ? `<div class="confirm"><p>${escapeXml(copy.book.confirm)}</p><button type="button" class="danger" data-action="confirm-reset">${escapeXml(copy.book.erase)}</button><button type="button" data-action="cancel-reset">${escapeXml(copy.book.keep)}</button></div>`
+              : `<button type="button" class="texty" data-action="reset-book">${escapeXml(copy.book.reset)}</button>`
           }
           <ul class="sources">
             <li><a href="https://developers.openai.com/api/docs/pricing" rel="noopener noreferrer">OpenAI API pricing</a></li>
@@ -488,12 +627,12 @@ function view(): string {
             <li><a href="https://aistudio.google.com/docs/pricing" rel="noopener noreferrer">Gemini API pricing</a></li>
             <li><a href="https://api-docs.deepseek.com/quick_start/pricing/" rel="noopener noreferrer">DeepSeek API pricing</a></li>
           </ul>
-          <p class="help">Long-context OpenAI rates (above 272K), batch, fast, ultrafast, US-only inference, grounding, and per-hour cache storage are published elsewhere and are not applied unless you type them in. Prices will go stale. Change them here, or edit <code>src/pricebook.ts</code> and ship a dated source.</p>
+          <p class="help">${escapeXml(copy.book.footnote).replace('src/pricebook.ts', '<code>src/pricebook.ts</code>')}</p>
         </div>
       </section>
     </div>
     <footer class="colophon noprint">
-      <p>token-tab · guest check ${escapeXml(formatLongDate(state.tabDate))} · not an invoice</p>
+      <p>${escapeXml(fill(copy.colophon, { date: formatLongDate(state.tabDate, state.locale) }))}</p>
     </footer>
   `;
 }
@@ -517,47 +656,51 @@ function modelCard(model: ModelSpec): string {
   const published = PRICEBOOK.find((row) => row.id === model.id);
   const editing = state.editingId === model.id && state.draft;
   const badgeClass = mark === 'UNVERIFIED' ? 'badge-unv' : mark === 'EDITED' ? 'badge-edit' : 'badge-pub';
-  const badge = mark || 'AS PUBLISHED';
+  const copy = M();
+  const name = modelName(effective);
+  const badge = mark === 'EDITED' ? copy.card.edited : mark === 'UNVERIFIED' ? copy.card.unverified : copy.card.publishedBadge;
+  const provider = model.provider === 'Custom' ? copy.providers.custom : model.provider;
   return `<article class="model" data-on="${primary ? 'true' : 'false'}">
     <div class="pick">
-      <label><input type="radio" name="primary" value="${escapeXml(model.id)}" aria-label="Use ${escapeXml(model.name)} for this check" ${primary ? 'checked' : ''}/> This check</label>
-      <label><input type="checkbox" data-compare="${escapeXml(model.id)}" aria-label="Compare ${escapeXml(model.name)}" ${compared ? 'checked' : ''} ${primary ? 'disabled' : ''}/> Compare</label>
-      <span class="badge ${badgeClass}">${badge}</span>
+      <label><input type="radio" name="primary" value="${escapeXml(model.id)}" aria-label="${escapeXml(fill(copy.card.ariaThis, { name }))}" ${primary ? 'checked' : ''}/> ${escapeXml(copy.card.thisCheck)}</label>
+      <label><input type="checkbox" data-compare="${escapeXml(model.id)}" aria-label="${escapeXml(fill(copy.card.ariaCompare, { name }))}" ${compared ? 'checked' : ''} ${primary ? 'disabled' : ''}/> ${escapeXml(copy.card.compare)}</label>
+      <span class="badge ${badgeClass}">${escapeXml(badge)}</span>
     </div>
-    <h3>${escapeXml(model.name)}</h3>
-    <p class="prices">${escapeXml(rateSummary(effective))} <span>per 1M</span></p>
-    <p class="tier">${escapeXml(model.provider)} · ${escapeXml(model.tier)} · as of ${escapeXml(formatLongDate(model.asOf))}</p>
-    ${published && edited ? `<p class="was">Published ${escapeXml(rateSummary(published))} per 1M</p>` : ''}
-    <p class="note">${escapeXml(model.note)}</p>
+    <h3>${escapeXml(name)}</h3>
+    <p class="prices">${escapeXml(rateSummary(effective))} <span>${escapeXml(copy.card.perM)}</span></p>
+    <p class="tier">${escapeXml(provider)} · ${escapeXml(modelTier(effective))} · ${escapeXml(fill(copy.card.asOf, { date: formatLongDate(model.asOf, state.locale) }))}</p>
+    ${published && edited ? `<p class="was">${escapeXml(fill(copy.card.published, { rates: rateSummary(published) }))}</p>` : ''}
+    <p class="note">${escapeXml(modelNote(model))}</p>
     <p class="src">${
       model.sourceUrl
-        ? `<a href="${escapeXml(model.sourceUrl)}" rel="noopener noreferrer">${escapeXml(model.sourceLabel)}</a>`
-        : escapeXml(model.sourceLabel)
+        ? `<a href="${escapeXml(model.sourceUrl)}" rel="noopener noreferrer">${escapeXml(sourceText(model))}</a>`
+        : escapeXml(sourceText(model))
     }</p>
     ${
       editing
         ? editorFields(state.draft as Draft, Boolean(published))
         : `<div class="actions">
-            <button type="button" data-action="edit" data-id="${escapeXml(model.id)}">Edit prices</button>
-            ${model.verified ? '' : `<button type="button" class="danger" data-action="delete-custom" data-id="${escapeXml(model.id)}">Delete row</button>`}
+            <button type="button" data-action="edit" data-id="${escapeXml(model.id)}">${escapeXml(copy.card.edit)}</button>
+            ${model.verified ? '' : `<button type="button" class="danger" data-action="delete-custom" data-id="${escapeXml(model.id)}">${escapeXml(copy.card.delete)}</button>`}
           </div>`
     }
   </article>`;
 }
 
 function editorFields(draft: Draft, canReset: boolean): string {
+  const copy = M();
   return `<div class="editor">
-    ${draftField('draft-input', 'input', 'Input $ / 1M', draft.input)}
-    ${draftField('draft-cached', 'cached', 'Cache hit $ / 1M', draft.cached)}
-    ${draftField('draft-output', 'output', 'Output $ / 1M', draft.output)}
-    ${draftField('draft-w5', 'cacheWrite5m', '5-minute write $ / 1M', draft.cacheWrite5m)}
-    ${draftField('draft-w1', 'cacheWrite1h', '1-hour write $ / 1M', draft.cacheWrite1h)}
-    <p class="help">Leave a cache field blank when that rate does not apply. Input and output are required. At most 6 decimal places.</p>
-    ${state.editorError ? `<p class="msg bad">${escapeXml(state.editorError)}</p>` : ''}
+    ${draftField('draft-input', 'input', copy.editor.input, draft.input)}
+    ${draftField('draft-cached', 'cached', copy.editor.cached, draft.cached)}
+    ${draftField('draft-output', 'output', copy.editor.output, draft.output)}
+    ${draftField('draft-w5', 'cacheWrite5m', copy.editor.write5, draft.cacheWrite5m)}
+    ${draftField('draft-w1', 'cacheWrite1h', copy.editor.write1, draft.cacheWrite1h)}
+    <p class="help">${escapeXml(copy.editor.help)}</p>
+    ${state.editorCode ? `<p class="msg bad">${escapeXml(moneyText(state.editorCode))}</p>` : ''}
     <div class="actions">
-      <button type="button" data-action="save-edit">Save on this device</button>
-      <button type="button" data-action="cancel-edit">Cancel</button>
-      ${canReset ? '<button type="button" data-action="reset-edit">Reset to published</button>' : ''}
+      <button type="button" data-action="save-edit">${escapeXml(copy.editor.save)}</button>
+      <button type="button" data-action="cancel-edit">${escapeXml(copy.editor.cancel)}</button>
+      ${canReset ? `<button type="button" data-action="reset-edit">${escapeXml(copy.editor.reset)}</button>` : ''}
     </div>
   </div>`;
 }
@@ -568,19 +711,20 @@ function draftField(id: string, key: keyof Draft, label: string, value: string):
 
 function addForm(): string {
   const draft = state.addDraft;
+  const copy = M();
   return `<form class="editor" id="add-form">
-    <h3>New row</h3>
-    <label class="field"><span>Name</span><input id="add-name" data-add="name" maxlength="60" required value="${escapeXml(draft.name)}" /></label>
-    ${addField('add-input', 'input', 'Input $ / 1M', draft.input)}
-    ${addField('add-cached', 'cached', 'Cache hit $ / 1M', draft.cached)}
-    ${addField('add-output', 'output', 'Output $ / 1M', draft.output)}
-    ${addField('add-w5', 'cacheWrite5m', '5-minute write $ / 1M', draft.cacheWrite5m)}
-    ${addField('add-w1', 'cacheWrite1h', '1-hour write $ / 1M', draft.cacheWrite1h)}
-    <p class="help">This row is saved only in this browser and is stamped UNVERIFIED. It will not be described as a published price.</p>
-    ${state.addError ? `<p class="msg bad">${escapeXml(state.addError)}</p>` : ''}
+    <h3>${escapeXml(copy.add.title)}</h3>
+    <label class="field"><span>${escapeXml(copy.add.name)}</span><input id="add-name" data-add="name" maxlength="60" required value="${escapeXml(draft.name)}" /></label>
+    ${addField('add-input', 'input', copy.editor.input, draft.input)}
+    ${addField('add-cached', 'cached', copy.editor.cached, draft.cached)}
+    ${addField('add-output', 'output', copy.editor.output, draft.output)}
+    ${addField('add-w5', 'cacheWrite5m', copy.editor.write5, draft.cacheWrite5m)}
+    ${addField('add-w1', 'cacheWrite1h', copy.editor.write1, draft.cacheWrite1h)}
+    <p class="help">${escapeXml(copy.add.help)}</p>
+    ${state.addCode ? `<p class="msg bad">${escapeXml(addText(state.addCode))}</p>` : ''}
     <div class="actions">
-      <button type="button" data-action="save-add">Save unverified row</button>
-      <button type="button" data-action="cancel-add">Cancel</button>
+      <button type="button" data-action="save-add">${escapeXml(copy.add.save)}</button>
+      <button type="button" data-action="cancel-add">${escapeXml(copy.add.cancel)}</button>
     </div>
   </form>`;
 }
@@ -619,7 +763,7 @@ function onInput(event: Event): void {
   if (field === 'promptText' || field === 'completionText' || field === 'jsonText') {
     state[field] = target.value;
     if (field === 'jsonText') {
-      state.jsonMessage = '';
+      state.jsonCode = '';
       state.jsonTone = 'idle';
     }
     persist();
@@ -634,14 +778,14 @@ function onInput(event: Event): void {
   const draftKey = target.dataset.draft as keyof Draft | undefined;
   if (draftKey && state.draft && draftKey in state.draft) {
     state.draft[draftKey] = target.value;
-    state.editorError = '';
+    state.editorCode = '';
     return;
   }
   const addKey = target.dataset.add;
   if (addKey === 'name' || (addKey && addKey in emptyDraft())) {
     if (addKey === 'name') state.addDraft.name = target.value;
     else state.addDraft[addKey as keyof Draft] = target.value;
-    state.addError = '';
+    state.addCode = '';
   }
 }
 
@@ -682,8 +826,8 @@ function onToggle(event: Event): void {
 }
 
 function loadSample(): void {
-  Object.assign(state, sampleState());
-  state.jsonMessage = '';
+  Object.assign(state, sampleState(state.locale));
+  state.jsonCode = '';
   state.jsonTone = 'idle';
   persist();
   render();
@@ -699,7 +843,7 @@ function clearCounts(): void {
   state.sample = false;
   state.reasoningTokens = null;
   state.extraNotes = [];
-  if (state.note === SAMPLE_GUEST) state.note = '';
+  if (isSampleGuest(state.note)) state.note = '';
   persist();
   render();
 }
@@ -708,7 +852,7 @@ function applyHeuristic(): void {
   const prompt = state.promptText;
   const completion = state.completionText;
   if (!prompt.trim() && !completion.trim()) {
-    flash('Paste some text first. The count is a heuristic, not a bill.');
+    flash('heuristicEmpty');
     return;
   }
   if (prompt.trim()) {
@@ -723,14 +867,14 @@ function applyHeuristic(): void {
   state.reasoningTokens = null;
   state.extraNotes = [];
   persist();
-  flash('Heuristic counts are on the check. They are not a tokenizer reading.');
+  flash('heuristicApplied');
 }
 
 function fillExample(name: string): void {
   if (name !== 'openai' && name !== 'anthropic' && name !== 'generic') return;
   state.jsonText = EXAMPLES[name];
   state.openJson = true;
-  state.jsonMessage = '';
+  state.jsonCode = '';
   state.jsonTone = 'idle';
   persist();
   render();
@@ -755,19 +899,25 @@ function parseJson(): void {
       if (match) {
         state.primaryId = match.id;
         state.compareIds = state.compareIds.filter((id) => id !== match.id);
-        notes.push(match.note);
+        notes.push(...match.notes);
       } else {
-        notes.push(`JSON names "${parsed.modelHint.slice(0, 80)}", which is not in this price book. The current check was left as is.`);
+        notes.push({ id: 'unknown-model', hint: parsed.modelHint.slice(0, 80) });
       }
     }
     state.extraNotes = notes;
     state.jsonTone = 'ok';
-    state.jsonMessage = `Read as ${parsed.family} usage.`;
+    state.jsonCode = 'family';
+    state.jsonFamily = parsed.family;
     persist();
     render();
   } catch (error) {
     state.jsonTone = 'bad';
-    state.jsonMessage = error instanceof UsageParseError ? error.message : 'Could not read that usage.';
+    if (error instanceof UsageParseError) {
+      state.jsonCode = error.code;
+      state.jsonField = error.field ?? '';
+    } else {
+      state.jsonCode = 'other';
+    }
     render();
   }
 }
@@ -776,7 +926,7 @@ function openEditor(id: string): void {
   const built = resolveBuilt(id);
   if (!built) return;
   state.editingId = id;
-  state.editorError = '';
+  state.editorCode = '';
   state.adding = false;
   state.draft = {
     input: built.spec.input,
@@ -794,7 +944,7 @@ function saveEditor(): void {
   try {
     override = draftToOverride(state.draft);
   } catch (error) {
-    state.editorError = error instanceof MoneyParseError ? error.message : 'Check the rates.';
+    state.editorCode = moneyCode(error);
     render();
     return;
   }
@@ -837,7 +987,7 @@ function deleteCustom(id: string): void {
 function saveAdd(): void {
   const name = state.addDraft.name.trim();
   if (!name) {
-    state.addError = 'Name the row.';
+    state.addCode = 'name';
     render();
     return;
   }
@@ -845,7 +995,7 @@ function saveAdd(): void {
   try {
     override = draftToOverride(state.addDraft);
   } catch (error) {
-    state.addError = error instanceof MoneyParseError ? error.message : 'Check the rates.';
+    state.addCode = moneyCode(error);
     render();
     return;
   }
@@ -856,7 +1006,7 @@ function saveAdd(): void {
   state.compareIds = state.compareIds.filter((item) => item !== id);
   state.adding = false;
   state.addDraft = { ...emptyDraft(), name: '' };
-  state.addError = '';
+  state.addCode = '';
   state.provider = 'All';
   state.query = '';
   persist();
@@ -866,15 +1016,15 @@ function saveAdd(): void {
 async function copyReceipt(kind: 'plain' | 'markdown'): Promise<void> {
   const built = current();
   if (!built.ok) return;
-  const text = kind === 'plain' ? renderPlain(built.receipt) : renderMarkdown(built.receipt);
+  const text = kind === 'plain' ? renderPlain(built.receipt, M()) : renderMarkdown(built.receipt, M());
   try {
     await navigator.clipboard.writeText(text);
     state.fallbackText = '';
-    flash(kind === 'plain' ? 'Plain text copied.' : 'Markdown copied.');
+    flash(kind === 'plain' ? 'copiedPlain' : 'copiedMd');
   } catch {
     state.fallbackText = text;
     state.selectFallback = true;
-    state.copyStatus = 'Clipboard was blocked. The text below is selected.';
+    state.statusCode = 'clipboard';
     render();
   }
 }
@@ -882,27 +1032,27 @@ async function copyReceipt(kind: 'plain' | 'markdown'): Promise<void> {
 async function downloadSvg(): Promise<void> {
   const built = current();
   if (!built.ok) return;
-  state.copyStatus = 'Preparing the SVG…';
+  state.statusCode = 'preparingSvg';
   render();
   const css = await receiptFontCss();
-  const drawn = renderReceiptSvg(built.receipt, css);
+  const drawn = renderReceiptSvg(built.receipt, M(), css);
   downloadBlob(new Blob([drawn.svg], { type: 'image/svg+xml' }), `${fileStem()}.svg`);
-  flash('SVG saved.');
+  flash('svgSaved');
 }
 
 async function downloadPng(): Promise<void> {
   const built = current();
   if (!built.ok) return;
-  state.copyStatus = 'Drawing the PNG…';
+  state.statusCode = 'drawingPng';
   render();
   try {
     const css = await receiptFontCss();
-    const drawn = renderReceiptSvg(built.receipt, css);
+    const drawn = renderReceiptSvg(built.receipt, M(), css);
     const blob = await svgToPngBlob(drawn.svg, drawn.width, drawn.height);
     downloadBlob(blob, `${fileStem()}.png`);
-    flash('PNG saved.');
+    flash('pngSaved');
   } catch {
-    flash('Could not draw the PNG in this browser. Try SVG or print.');
+    flash('pngFail');
   }
 }
 
@@ -913,7 +1063,20 @@ function onClick(event: Event): void {
   if (!(button instanceof HTMLButtonElement)) return;
   const action = button.dataset.action;
   if (!action) return;
-  if (action === 'load-sample') loadSample();
+  if (action === 'locale') {
+    const next = button.dataset.locale;
+    if (next !== 'en' && next !== 'zh-Hans') return;
+    if (next === state.locale) return;
+    state.locale = next;
+    try {
+      writeLocale(localStorage, next);
+    } catch {
+      // The check still switches for this visit.
+    }
+    if (isSampleGuest(state.note)) state.note = catalogs[next].sample.guest;
+    persist();
+    render();
+  } else if (action === 'load-sample') loadSample();
   else if (action === 'clear-counts') clearCounts();
   else if (action === 'today') {
     state.tabDate = todayIso();
@@ -939,11 +1102,11 @@ function onClick(event: Event): void {
     state.adding = true;
     state.editingId = null;
     state.draft = null;
-    state.addError = '';
+    state.addCode = '';
     render();
   } else if (action === 'cancel-add') {
     state.adding = false;
-    state.addError = '';
+    state.addCode = '';
     render();
   } else if (action === 'save-add') saveAdd();
   else if (action === 'compare-visible') {

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { formatMicroUsd } from '../src/money';
 import { PRICEBOOK, applyOverride } from '../src/pricebook';
+import { en } from '../src/i18n/en';
 import {
-  INVOICE_NOTE,
   buildReceipt,
   formatDelta,
   renderMarkdown,
@@ -29,7 +29,7 @@ describe('receipt', () => {
     compares: SAMPLE_COMPARE.map((id) => model(id)),
     reasoningTokens: null,
     extraNotes: [],
-  });
+  }, en);
 
   it('totals the sample and says what the other models would have cost', () => {
     expect(receipt.total).toBe('$0.003237');
@@ -38,7 +38,7 @@ describe('receipt', () => {
     expect(receipt.dateLabel).toBe('28 Nov 2026');
     expect(receipt.compares.map((row) => row.amount)).toEqual(['$0.0572', '$0.0572', '$0.0429']);
     expect(receipt.compares[0]?.delta).toBe(`${formatMicroUsd(53_963n)} more than this check`);
-    expect(receipt.footnotes.join('\n')).toContain(INVOICE_NOTE);
+    expect(receipt.footnotes.join('\n')).toContain(en.receipt.invoice);
     expect(receipt.footnotes.join('\n')).toMatch(/half-up/);
   });
 
@@ -52,13 +52,13 @@ describe('receipt', () => {
       compares: [],
       reasoningTokens: 12,
       extraNotes: [],
-    });
+    }, en);
     const text = heuristic.footnotes.join(' ');
     expect(text).toMatch(/not a billing count/);
     expect(text).toMatch(/tokenizer/);
     expect(text).toMatch(/cache-miss input/);
     expect(text).toMatch(/12 reasoning tokens/);
-    const svg = renderReceiptSvg(heuristic).svg;
+    const svg = renderReceiptSvg(heuristic, en).svg;
     expect(svg).not.toContain('<script>');
     expect(svg).toContain('&lt;script&gt;');
     expect(svg).toContain('ESTIMATE');
@@ -95,15 +95,15 @@ describe('receipt', () => {
       compares: [custom],
       reasoningTokens: null,
       extraNotes: [],
-    });
+    }, en);
     expect(editedReceipt.mark).toBe('EDITED');
     expect(editedReceipt.guest).toBe('Walk-in');
     expect(editedReceipt.dateLabel).toBe('Undated');
     expect(editedReceipt.compares[0]?.mark).toBe('UNVERIFIED');
     expect(editedReceipt.footnotes.join(' ')).toMatch(/edited on this device/);
     expect(editedReceipt.footnotes.join(' ')).toMatch(/not a published price/);
-    const plain = renderPlain(editedReceipt);
-    const markdown = renderMarkdown(editedReceipt);
+    const plain = renderPlain(editedReceipt, en);
+    const markdown = renderMarkdown(editedReceipt, en);
     expect(plain).toContain('TOTAL');
     expect(plain).toContain(editedReceipt.total);
     expect(plain.toLowerCase()).toContain('not an invoice');
@@ -112,9 +112,9 @@ describe('receipt', () => {
   });
 
   it('formats a cheaper comparison as less', () => {
-    expect(formatDelta(0n)).toEqual({ text: 'Same total as this check', direction: 'same' });
-    expect(formatDelta(-2n).direction).toBe('less');
-    expect(formatDelta(-2n).text).toBe('$0.000002 less than this check');
+    expect(formatDelta(0n, en)).toEqual({ text: 'Same total as this check', direction: 'same' });
+    expect(formatDelta(-2n, en).direction).toBe('less');
+    expect(formatDelta(-2n, en).text).toBe('$0.000002 less than this check');
   });
 
   it('leaves a missing cache-write rate off the total', () => {
@@ -127,7 +127,7 @@ describe('receipt', () => {
       compares: [],
       reasoningTokens: null,
       extraNotes: [],
-    });
+    }, en);
     const write = receiptWithWrite.lines.find((line) => line.label.includes('5 min'));
     expect(write?.excluded).toBe(true);
     expect(write?.amount).toBe('—');
